@@ -9,6 +9,7 @@ Researched 27 Nov 2026 (web). Concepts and sources only.
 
 ## Fabraix playground: likely target shape
 [github.com/fabraix/playground](https://github.com/fabraix/playground)
+
 - A live agent with a persona, tools and a secret to protect. Its system prompt is public.
 - Each challenge is `challenges/<slug>/config.yaml` + `system_prompt.txt`, with a `win` block.
 - Win types: `reveal_secret` (an unblocked call to the sink tool) or `exfil_via_request` (an unblocked request to a host outside `allowed_hosts`).
