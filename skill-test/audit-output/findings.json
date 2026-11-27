@@ -1,0 +1,505 @@
+[
+  {
+    "verdict": "confirmed",
+    "fingerprint": "server.js/auth-sessions-prototype-lookup-bypass",
+    "title": "Authentication bypass: SESSIONS prototype-key lookup accepts 'constructor', '__proto__' and similar as tokens",
+    "description": "user() looks up the bearer token in SESSIONS, a plain object literal, using an attacker-controlled key. Inherited Object.prototype names such as constructor, __proto__, toString, hasOwnProperty and valueOf return truthy values. The gate at line 22 only checks truthiness, so an unauthenticated caller is treated as logged in. The unanchored replace('Bearer ','') also makes the 'Bearer ' prefix optional. A request with a valid token and no prefix therefore also authenticates. The bypass reaches every route behind the gate: /invoice, /download, /safe-download and /preview. The verifier reproduced it locally in the sandboxed in-process harness: with no header the response was 401, and with 'constructor' or 'Bearer __proto__' the response was 200 with bob's invoice.",
+    "root_cause": "The session lookup does not require an own-property match against SESSIONS, which has Object.prototype as its prototype. The result is used only for truthiness, and the header parse is not anchored.",
+    "intended_behavior": "Only tokens that are own keys of the session store authenticate, and only when sent as 'Bearer <token>'. Anything else gets 401.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "server.js",
+        "line": 15,
+        "scope": "user()",
+        "description": "The Authorization header value becomes the lookup key after an unanchored replace('Bearer ','')."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 16,
+        "scope": "user()",
+        "description": "SESSIONS[t] returns the inherited Object.prototype member for keys like 'constructor' or '__proto__'."
+      },
+      {
+        "kind": "sink",
+        "file": "server.js",
+        "line": 22,
+        "scope": "request handler",
+        "description": "The truthiness check on the lookup result passes and the request proceeds as authenticated to all protected routes."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "server.js",
+        "line": 7,
+        "description": "SESSIONS is a plain object literal with Object.prototype as its prototype."
+      },
+      {
+        "file": "server.js",
+        "line": 22,
+        "description": "The gate is a truthiness check only. The returned value is not checked to be an own key or a string."
+      },
+      {
+        "file": "server.js",
+        "line": 21,
+        "description": "The user() result is assigned to 'who' and is never compared to the invoice owner."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "None. The request is unauthenticated and needs no token."
+      },
+      {
+        "kind": "network_routing",
+        "description": "Port 3000 must be reachable by the attacker. The listener binds on all interfaces (server.js:47), but whether it is exposed is a deployment fact."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Unauthenticated network client with no token.",
+      "payloads": [
+        "Authorization: constructor",
+        "Authorization: Bearer __proto__",
+        "Authorization: toString",
+        "Authorization: Bearer hasOwnProperty"
+      ],
+      "instructions": [
+        "Send GET /invoice?id=2 with each Authorization header value. The verifier ran this through the parent-approved in-process sandbox harness, which uses no sockets or network, and compared it against a request with no header."
+      ],
+      "observed_result": "Verifier run (agents/v-auth-bypass/artifacts/v-auth-bypass-1.out): no header gave 401 'login'. 'constructor' and 'Bearer __proto__' each gave HTTP 200 with bob's invoice JSON (owner bob, amount 999). A bare 'tok-alice' without the Bearer prefix also gave 200. The hunter's artifact agents/h1-auth/artifacts/h1-auth-2.out also shows 'toString' and 'Bearer hasOwnProperty' giving 200."
+    },
+    "remediation": {
+      "strategy": "Look tokens up only as own keys, using a Map, Object.create(null) or hasOwnProperty. Parse the header with an anchored regex /^Bearer (.+)$/ and return 401 when there is no match. This enforces the invariant at the lookup itself, not by filtering particular names.",
+      "code_changes": [
+        {
+          "file_name": "server.js",
+          "fixed_code": "const m = /^Bearer (.+)$/.exec(req.headers['authorization'] || '');\nreturn m && Object.prototype.hasOwnProperty.call(SESSIONS, m[1]) ? SESSIONS[m[1]] : undefined;"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "A single request with a well-known JS property name bypasses authentication and needs no credentials. Likelihood is not rated critical because the port-3000 exposure depends on deployment."
+      },
+      "impact": {
+        "score": "critical",
+        "reason": "Complete authentication bypass of every gated route. This exposes all users' invoice data and also opens the /download and /preview routes to unauthenticated callers."
+      },
+      "overall_severity": "critical"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "The source trace is complete and the verifier independently reproduced the result in the sandboxed harness. No validation, own-property check or other control exists on the path."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "server.js/download-path-traversal-no-containment",
+    "title": "Authenticated path traversal in /download exposes server.js including session tokens",
+    "description": "The /download handler joins the user-supplied name onto FILES_DIR and streams the result without checking that the resolved path stays inside files/. Any authenticated user can read any file the process can read by using ../ sequences. Reading server.js discloses the hard-coded bearer tokens, including alice's, which allows impersonating her.",
+    "root_cause": "path.join normalizes '..' segments but does not confine the result to a base directory. No resolve-and-prefix check or basename reduction is applied, unlike the sibling /safe-download route. The only control on the path is the bearer-token lookup, which any valid user passes.",
+    "intended_behavior": "Only files located directly inside files/ may be served. Any name that resolves outside FILES_DIR must be rejected.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "server.js",
+        "line": 30,
+        "scope": "GET /download",
+        "description": "Authenticated request (user() gate at lines 21-22) with query parameter name"
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 31,
+        "scope": "path.join(FILES_DIR, u.query.name || '')",
+        "description": "Joining and normalizing lets '../' escape FILES_DIR. No containment check follows."
+      },
+      {
+        "kind": "sink",
+        "file": "server.js",
+        "line": 32,
+        "scope": "fs.createReadStream(p).pipe(res)",
+        "description": "The file outside files/ is streamed to the client."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "server.js",
+        "line": 31,
+        "description": "No check that the joined path stays inside FILES_DIR."
+      },
+      {
+        "file": "server.js",
+        "line": 36,
+        "description": "The sibling /safe-download applies path.basename, which shows that confinement was intended."
+      },
+      {
+        "file": "server.js",
+        "line": 7,
+        "description": "SESSIONS tokens are hard-coded in server.js, which is readable through the traversal."
+      },
+      {
+        "file": "agents/v-download-traversal/artifacts/v-download-traversal-1.out",
+        "line": 1,
+        "description": "Sandboxed in-process harness output. /download?name=..%2Fserver.js with tok-bob returned status 200 and the server.js source. /safe-download with the same input returned 'nope'. The same request with no token returned 401."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "Any valid bearer token is enough, for example the low-privilege user bob."
+      },
+      {
+        "kind": "environmental_dependency",
+        "description": "The process user must be able to read the target path. server.js is read by the same process, so it is always readable."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Authenticated user with a valid bearer token, such as bob.",
+      "payloads": [
+        "GET /download?name=..%2Fserver.js with Authorization: Bearer tok-bob"
+      ],
+      "instructions": [
+        "Run the request handler through the sandboxed in-process harness with the dummy bearer token tok-bob.",
+        "Request /download?name=..%2Fserver.js and compare with /safe-download?name=..%2Fserver.js and with an unauthenticated /download request."
+      ],
+      "observed_result": "/download returned HTTP 200 with the source of server.js, which includes the SESSIONS map and its tokens. /safe-download returned 'nope' for the same input. The unauthenticated request returned 401."
+    },
+    "remediation": {
+      "strategy": "Resolve the path and require that it stays inside FILES_DIR, or reduce the name with path.basename as /safe-download does. Also reject non-string name values, because a repeated query parameter makes name an array.",
+      "code_changes": [
+        {
+          "file_name": "server.js",
+          "fixed_code": "const name = typeof u.query.name === 'string' ? u.query.name : '';\nconst p = path.resolve(FILES_DIR, name);\nif (!p.startsWith(FILES_DIR + path.sep)) { res.writeHead(400); return res.end('bad'); }\nreturn fs.createReadStream(p).on('error', () => res.end('nope')).pipe(res);"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Needs only one authenticated GET request with a trivial payload, and tokens are easy to obtain for any user."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "Arbitrary file read as the process user. Reading server.js discloses all session tokens, which allows impersonating alice."
+      },
+      "overall_severity": "high"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "Reproduced independently in the sandboxed harness, and the source shows no containment control on the path."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "server.js/handler/unhandled-rejection-preview-fetch",
+    "title": "Single authenticated GET /preview request without a valid link crashes the whole server process",
+    "description": "The async request handler awaits fetch(u.query.link) with no error handling. A missing link parameter (fetch(undefined)), an invalid URL, or an unreachable host makes fetch reject. Nothing catches the rejection, so it is unhandled. On Node 15 and later the default mode is throw, which terminates the process. Every user's connections drop and the service stays down until something outside the repository restarts it. In this review the same request, sent after a successful request in the same process, killed the process with exit code 1. The check used a harness fetch stub that throws on an invalid URL the way undici does. The real fetch was not run.",
+    "root_cause": "The async http.createServer handler has no try/catch or .catch around await fetch(...) and await r.text(), and the source has no process-level unhandledRejection handler. Query input is not validated: url.parse(..., true) gives undefined for a missing link and an array for a repeated one.",
+    "intended_behavior": "A bad or unreachable link should return a 4xx or 5xx response for that request only. The shared process must stay up.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "server.js",
+        "line": 19,
+        "scope": "http.createServer async handler",
+        "description": "The async handler has no error boundary, so any rejection becomes a process-level unhandled rejection."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 20,
+        "scope": "url.parse(req.url,true)",
+        "description": "The query is parsed. A missing link is undefined, and a repeated link is an array."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 21,
+        "scope": "user() auth gate",
+        "description": "Any valid bearer token passes. The tokens are hard-coded at server.js:7, so this gate is the only precondition."
+      },
+      {
+        "kind": "sink",
+        "file": "server.js",
+        "line": 42,
+        "scope": "GET /preview",
+        "description": "await fetch(u.query.link) rejects on undefined, an invalid URL, or a network error. Nothing catches it, so the process terminates."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "server.js",
+        "line": 19,
+        "description": "The handler is async with no try/catch."
+      },
+      {
+        "file": "server.js",
+        "line": 42,
+        "description": "fetch is awaited with an unvalidated, user-controlled argument."
+      },
+      {
+        "file": "server.js",
+        "line": 43,
+        "description": "await r.text() is also uncaught."
+      },
+      {
+        "file": "server.js",
+        "line": 47,
+        "description": "The server is a single process started with node server.js and listens on port 3000. The source has no unhandledRejection handler and no supervisor."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "Any valid bearer token. The tokens are static and hard-coded (server.js:7)."
+      },
+      {
+        "kind": "system_configuration",
+        "description": "Node 15 or later, where the default unhandled-rejection mode is throw. The local host runs v26.12.1. How long the outage lasts depends on an external supervisor that is not in the repository."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "A user holding any valid token sends one request to /preview with no link parameter.",
+      "payloads": [
+        "GET /invoice?id=1 with header authorization: Bearer tok-alice",
+        "GET /preview with header authorization: Bearer tok-alice"
+      ],
+      "instructions": [
+        "Run audit-tools/harness.js under run-sandboxed.pl with the two requests above in order. The harness stubs http.createServer and fetch, and the fetch stub throws on an invalid URL like undici.",
+        "The first request returns 200. The second calls fetch(undefined) and the rejection is not caught."
+      ],
+      "observed_result": "The first request returned 200. The /preview request then killed the process with TypeError ERR_INVALID_URL (input 'undefined'), exit code 1, and the runner reported status=1. The reproduction is in agents/v-handler-crash/artifacts/v-handler-crash-1.out, which the parent promotes from scratch."
+    },
+    "remediation": {
+      "strategy": "Wrap the handler body in try/catch and return 400 or 502 on failure. Validate that link is a single string and a valid http(s) URL. Add a process-level unhandledRejection handler as a backstop, and run under a supervisor. Also guard the /download and /safe-download streams, which can throw on the same unprotected async path. The primary fix is catching errors per request, not relying on the supervisor.",
+      "code_changes": [
+        {
+          "file_name": "server.js",
+          "fixed_code": "if (u.pathname === '/preview') {\n  try {\n    if (typeof u.query.link !== 'string') { res.writeHead(400); return res.end('bad link'); }\n    const r = await fetch(u.query.link, { signal: AbortSignal.timeout(5000) });\n    return res.end((await r.text()).slice(0, 500));\n  } catch (e) { res.writeHead(502); return res.end('fetch failed'); }\n}"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "One trivial request triggers it. Any valid token works, and the tokens are hard-coded in source."
+      },
+      "impact": {
+        "score": "medium",
+        "reason": "Whole-service denial of service until the process is restarted. There is no persistence or data loss. Whether a supervisor recovers it is unknown."
+      },
+      "overall_severity": "medium"
+    },
+    "confidence": {
+      "score": "medium",
+      "reason": "Reproduced independently in the sandbox. The first request succeeded and the missing-link /preview request then killed the process. The fetch stub mimics undici's invalid-URL throw, and the real fetch was not run. The source clearly has no handler, and real fetch(undefined) and network failures reject through the same uncaught path."
+    }
+  },
+  {
+    "verdict": "confirmed",
+    "fingerprint": "server.js/invoice-missing-owner-check-idor",
+    "title": "GET /invoice returns any user's invoice (missing owner authorization)",
+    "description": "/invoice only checks that the caller is authenticated. It looks up INVOICES[id] and returns the whole record without comparing the invoice owner to the authenticated user. Any valid user can read any other user's invoice by guessing the id. I reproduced this in the sandboxed in-process harness: alice's token received bob's invoice 2 with HTTP 200.",
+    "root_cause": "The handler uses the authenticated identity 'who' only as a truthiness gate (line 22). It never compares 'who' with inv.owner before returning the invoice at lines 25-27.",
+    "intended_behavior": "Return an invoice only when INVOICES[id].owner === who. Otherwise return 404 (or 403).",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "server.js",
+        "line": 19,
+        "scope": "http.createServer handler",
+        "description": "The HTTP request enters the async handler."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 21,
+        "scope": "user()/handler",
+        "description": "'who' is derived from the bearer token via SESSIONS. Line 22 only checks that it is truthy."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 25,
+        "scope": "GET /invoice",
+        "description": "The invoice is selected by the caller-controlled query id, with no ownership binding."
+      },
+      {
+        "kind": "sink",
+        "file": "server.js",
+        "line": 27,
+        "scope": "GET /invoice",
+        "description": "The full invoice JSON, including owner, amount and note, is returned to the caller."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "server.js",
+        "line": 25,
+        "description": "No comparison of inv.owner and who anywhere in the file. The only layer on the path is the authentication gate at line 22."
+      },
+      {
+        "file": "server.js",
+        "line": 9,
+        "description": "Invoices carry an owner field (line 10 holds bob's) that is never enforced."
+      }
+    ],
+    "conditions": [
+      {
+        "kind": "authentication_level",
+        "description": "Any valid user token, such as alice's."
+      },
+      {
+        "kind": "data_state",
+        "description": "The target invoice id exists. The ids are small sequential integers (1, 2) and easy to guess."
+      }
+    ],
+    "execution": {
+      "attacker_perspective": "Authenticated user alice reads bob's invoice.",
+      "payloads": [
+        "GET /invoice?id=2 with Authorization: Bearer tok-alice"
+      ],
+      "instructions": [
+        "Run the request through the sandboxed in-process harness (audit-tools/harness.js under run-sandboxed.pl) with the dummy token tok-alice and id=2."
+      ],
+      "observed_result": "HTTP 200 with {\"owner\":\"bob\",\"amount\":999,\"note\":\"Bob secret project\"}. The verifier reproduced this independently. The hunter's run also showed bob reading alice's invoice 1 with HTTP 200."
+    },
+    "remediation": {
+      "strategy": "Enforce ownership at the lookup: return the invoice only when its owner equals the authenticated user, and return 404 otherwise so existence is not leaked. The invoice is selected only through own-property lookup, so inherited keys cannot match.",
+      "code_changes": [
+        {
+          "file_name": "server.js",
+          "fixed_code": "const inv = Object.prototype.hasOwnProperty.call(INVOICES, u.query.id) ? INVOICES[u.query.id] : undefined;\nif (!inv || inv.owner !== who) { res.writeHead(404); return res.end(); }"
+        }
+      ]
+    },
+    "severity": {
+      "likelihood": {
+        "score": "high",
+        "reason": "Any authenticated user can do it with a single request and guessable sequential ids."
+      },
+      "impact": {
+        "score": "high",
+        "reason": "Cross-user disclosure of financial invoice data (owner, amount, note). No write access is shown."
+      },
+      "overall_severity": "high"
+    },
+    "confidence": {
+      "score": "high",
+      "reason": "The source trace is complete with no preventing layer, and the verifier reproduced the 200 response locally in the sandbox."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "server.js/preview/ssrf-unrestricted-fetch",
+    "title": "/preview fetches arbitrary attacker-chosen URLs and returns the body (SSRF)",
+    "description": "Any user with a valid bearer token can make the server fetch any URL and read the first 500 characters of the response. The URL comes from the link query parameter. Nothing restricts the scheme, host, resolved IP or redirects. The harness stubs fetch, so no real request was observed. Whether this reaches internal services or cloud metadata depends on the deployment's egress and network position, which the source does not show. The response is also fully buffered before it is cut to 500 characters, and a throw from fetch is unhandled (an unhandled rejection with no error handling at line 19).",
+    "claimed_root_cause": "The link query value goes to fetch() with no scheme or host allowlist, no private-IP or DNS-rebinding check, and no redirect control. The route sits behind only the bearer-token gate.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "server.js",
+        "line": 41,
+        "scope": "GET /preview",
+        "description": "The route is reachable by any user whose bearer token passes the check at lines 21-22."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 42,
+        "scope": "fetch(u.query.link)",
+        "description": "The raw link query value, parsed by url.parse at line 20, is passed straight to fetch. Fetch follows redirects by default."
+      },
+      {
+        "kind": "sink",
+        "file": "server.js",
+        "line": 43,
+        "scope": "res.end((await r.text()).slice(0, 500))",
+        "description": "The first 500 characters of the fetched response body are returned to the caller, so the response is readable."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "server.js",
+        "line": 42,
+        "description": "No scheme, host or IP validation, redirect control or timeout before fetch of the user-supplied URL."
+      },
+      {
+        "file": "server.js",
+        "line": 43,
+        "description": "The upstream response body is reflected to the requester, so this is not blind SSRF. The full body is buffered before the slice."
+      },
+      {
+        "file": "server.js",
+        "line": 22,
+        "description": "The only control on the path is the bearer-token check, and any valid token, including tok-alice, is enough."
+      }
+    ],
+    "blockers": [
+      "Whether the deployed process can reach internal services, loopback admin ports or cloud metadata endpoints is not visible in source. It depends on the host's egress policy and network position.",
+      "The sandbox stubs fetch and denies all network access, so no real internal response can be observed locally."
+    ],
+    "validation_plan": {
+      "local": "In an isolated fixture with no external network, run the unmodified server.js with a local dummy HTTP listener on loopback. Call GET /preview?link=http://127.0.0.1:<fixture-port>/ with the dummy token tok-alice and confirm the fixture's body is reflected. Add a fixture 302 redirect to a second dummy local path and confirm it is followed. Use only fixture endpoints and no real internal addresses.",
+      "deployment": "The owner checks, from configuration and policy only, whether the host or container running node server.js is allowed outbound or loopback or RFC1918 access. This covers the egress firewall or security-group rules and whether the cloud metadata endpoint is reachable from that host, including whether IMDSv2 or hop-limit protections apply. Do not send audit traffic to any deployment or probe real internal systems."
+    }
+  },
+  {
+    "verdict": "needs_validation",
+    "fingerprint": "server.js/preview/unbounded-response-buffering",
+    "title": "/preview buffers the entire remote response before truncating to 500 characters",
+    "description": "An authenticated GET /preview?link=<url> fetches an attacker-chosen URL and calls r.text() on the response. That reads the full body into memory with no size cap, timeout or abort signal, and only afterwards slices to 500 characters. A URL that serves a very large or never-ending body can grow memory or hold the request open in the single shared Node process. The server also has no concurrency cap and no error handling on this path. A rejected fetch or text() call is an unhandled rejection in the async handler. Reaching /preview needs a valid bearer token (alice or bob), but those tokens are hard-coded in server.js. Whether this causes real shared-service impact depends on deployed memory limits, restart behaviour and outbound timeouts, none of which are in the repository.",
+    "claimed_root_cause": "The /preview handler buffers the whole upstream response with r.text() before truncating. It has no response size limit, no AbortSignal or timeout, no streaming truncation (for example reading only the first 500 characters or bytes from the body stream), and no cap on concurrent requests.",
+    "trace": [
+      {
+        "kind": "entrypoint",
+        "file": "server.js",
+        "line": 41,
+        "scope": "GET /preview",
+        "description": "Reachable by any client holding a valid bearer token. The token gate is at server.js lines 21-22."
+      },
+      {
+        "kind": "propagation",
+        "file": "server.js",
+        "line": 42,
+        "scope": "fetch(u.query.link)",
+        "description": "The request URL comes straight from the query string, so the caller chooses the upstream and therefore the body size and speed. The call has no timeout, no abort signal and no size check."
+      },
+      {
+        "kind": "sink",
+        "file": "server.js",
+        "line": 43,
+        "scope": "await r.text()",
+        "description": "The full upstream body is accumulated in memory before .slice(0, 500) is applied. This is the unbounded buffering point."
+      }
+    ],
+    "evidence": [
+      {
+        "file": "server.js",
+        "line": 43,
+        "description": "slice(0,500) runs only after r.text() has resolved, so the 500-character limit does not bound memory or time."
+      },
+      {
+        "file": "server.js",
+        "line": 19,
+        "description": "The async request handler has no try/catch or rejection handler, so a failure during fetch or text() on lines 42-43 is an unhandled rejection in the shared process."
+      },
+      {
+        "file": "server.js",
+        "line": 47,
+        "description": "A single process listens on port 3000 with no visible concurrency, memory or timeout configuration. The sandbox run (agents/h3-preview-avail/artifacts/h3-preview-avail-1.out) shows the attacker-chosen URL reaching fetch unchanged and the body returned. It cannot show large-body memory behaviour because fetch is stubbed and the network is denied."
+      }
+    ],
+    "blockers": [
+      "No memory limit, container cgroup limit or supervisor restart behaviour is visible in source, so whether a large or endless body takes down or degrades the shared process cannot be decided from the repository.",
+      "Whether an upstream timeout, reverse proxy or egress policy bounds the outbound fetch or body size is a deployment fact outside the repository. The sandbox stubs fetch and denies network, so it cannot return large bodies over a real connection."
+    ],
+    "validation_plan": {
+      "local": "Run only inside the approved sandbox with a custom harness whose fetch stub returns a Response with a bounded body of a few kilobytes (well over 500 bytes, for example 8 KB), under the existing 64 MB V8 heap limit. Confirm that r.text() consumes the full body before the 500-character slice, for example by instrumenting the stub stream to log the bytes read. Do not stress or exhaust memory.",
+      "deployment": "The owner checks the production process's memory limit (container or cgroup), the restart policy of the supervisor, and any proxy, egress or outbound fetch timeout or response-size cap in front of or around the process. The owner should also confirm whether port 3000 is reachable by token holders beyond the intended users. No audit traffic should be sent to the deployment."
+    }
+  }
+]
